@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -98,6 +99,11 @@ func runWebhook(c *gin.Context, logger *zap.Logger, cfg webhookConfig, validate 
 	}
 
 	warnings, err := validate(c.Request.Context(), review.Request)
+	if len(warnings) > 0 {
+		// Warnings ride along on allowed and denied responses alike: a denial
+		// can still carry context (e.g. resources whose usage is unknown).
+		review.Response.Warnings = warnings
+	}
 	if err != nil {
 		code := http.StatusForbidden
 		reason := "quota_exceeded"
@@ -125,9 +131,6 @@ func runWebhook(c *gin.Context, logger *zap.Logger, cfg webhookConfig, validate 
 		metrics.WebhookAdmissionDenied.WithLabelValues(cfg.name, reason).Inc()
 	} else {
 		review.Response.Allowed = true
-		if len(warnings) > 0 {
-			review.Response.Warnings = warnings
-		}
 		metrics.WebhookAdmissionDecision.WithLabelValues(cfg.name, op, "allowed").Inc()
 	}
 
@@ -188,23 +191,40 @@ func validateAgainstCRQ(
 	return validateCRQStatusUsage(crq, resourceName, requested, logger, quota.GetCorrelationID(ctx))
 }
 
-// validateCRQStatusUsage compares an in-memory CRQ status against a request.
-// Split from validateAgainstCRQ so multi-resource handlers can resolve the
-// CRQ once. crq must be non-nil.
-func validateCRQStatusUsage(
+// usageEvaluation is the outcome of checking one resource against a CRQ
+// snapshot, before any admission decision is made.
+type usageEvaluation struct {
+	// exceeded is true when status usage + requested would exceed the hard
+	// limit — a confirmed violation.
+	exceeded bool
+	// unknown is true when the resource is hard-limited but the CRQ status
+	// carries no usage for it yet (cold start / new key), so the limit cannot
+	// be enforced for this request.
+	unknown bool
+	// detail describes the confirmed violation; empty unless exceeded is true.
+	detail string
+}
+
+// evaluateCRQStatusUsage compares an in-memory CRQ status against a request and
+// reports the outcome without deciding admission. Split from
+// validateCRQStatusUsage so multi-resource handlers can evaluate every touched
+// resource against the same CRQ snapshot and aggregate the results.
+// crq must be non-nil. Logging and metrics match what validateCRQStatusUsage
+// has always emitted.
+func evaluateCRQStatusUsage(
 	crq *quotav1alpha1.ClusterResourceQuota,
 	resourceName corev1.ResourceName,
 	requested resource.Quantity,
 	logger *zap.Logger,
 	correlationID string,
-) error {
+) usageEvaluation {
 	quotaLimit, exists := crq.Spec.Hard[resourceName]
 	if !exists {
 		logger.Debug("No quota limit defined for resource, allowing operation",
 			zap.String("correlation_id", correlationID),
 			zap.String("resource", string(resourceName)),
 			zap.String("crq_name", crq.Name))
-		return nil
+		return usageEvaluation{}
 	}
 
 	currentUsage, ok := crq.Status.Total.Used[resourceName]
@@ -215,7 +235,7 @@ func validateCRQStatusUsage(
 			zap.String("resource", string(resourceName)),
 			zap.String("crq_name", crq.Name))
 		metrics.WebhookStatusMissing.WithLabelValues(crq.Name, string(resourceName)).Inc()
-		return nil
+		return usageEvaluation{unknown: true}
 	}
 
 	totalUsage := currentUsage.DeepCopy()
@@ -242,14 +262,16 @@ func validateCRQStatusUsage(
 
 		if crq.Spec.EnforcementMode == quotav1alpha1.EnforcementModeReportOnly {
 			metrics.WebhookQuotaViolationAdmitted.WithLabelValues(crq.Name, string(resourceName)).Inc()
-			return nil
 		}
 
-		return fmt.Errorf(
-			"ClusterResourceQuota '%s' %s limit exceeded: requested %s, current usage %s, "+
-				"quota limit %s, total would be %s",
-			crq.Name, resourceName, requested.String(), currentUsage.String(),
-			quotaLimit.String(), totalUsage.String())
+		return usageEvaluation{
+			exceeded: true,
+			detail: fmt.Sprintf(
+				"ClusterResourceQuota '%s' %s limit exceeded: requested %s, current usage %s, "+
+					"quota limit %s, total would be %s",
+				crq.Name, resourceName, requested.String(), currentUsage.String(),
+				quotaLimit.String(), totalUsage.String()),
+		}
 	}
 
 	logger.Debug("CRQ validation passed",
@@ -257,6 +279,23 @@ func validateCRQStatusUsage(
 		zap.String("resource", string(resourceName)),
 		zap.String("requested_quantity", requested.String()),
 		zap.String("crq_name", crq.Name))
+	return usageEvaluation{}
+}
+
+// validateCRQStatusUsage compares an in-memory CRQ status against a request.
+// Split from validateAgainstCRQ so multi-resource handlers can resolve the
+// CRQ once. crq must be non-nil.
+func validateCRQStatusUsage(
+	crq *quotav1alpha1.ClusterResourceQuota,
+	resourceName corev1.ResourceName,
+	requested resource.Quantity,
+	logger *zap.Logger,
+	correlationID string,
+) error {
+	eval := evaluateCRQStatusUsage(crq, resourceName, requested, logger, correlationID)
+	if eval.exceeded && crq.Spec.EnforcementMode != quotav1alpha1.EnforcementModeReportOnly {
+		return errors.New(eval.detail)
+	}
 	return nil
 }
 

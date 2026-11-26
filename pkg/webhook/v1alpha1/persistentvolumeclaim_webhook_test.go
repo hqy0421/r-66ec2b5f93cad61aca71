@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	. "github.com/onsi/ginkgo/v2"
@@ -283,6 +284,140 @@ var _ = Describe("PersistentVolumeClaimWebhook", func() {
 
 			resp := sendWebhookRequest(engine, review)
 			Expect(resp.Response.Allowed).To(BeTrue())
+		})
+
+		// overcommittedCRQ hard-limits every dimension a PVC touches and seeds
+		// usage at the limit, so any create exceeds all of them at once.
+		overcommittedCRQ := func() *quotav1alpha1.ClusterResourceQuota {
+			return makeCRQ(crqName, labels,
+				quotav1alpha1.ResourceList{
+					usage.ResourceRequestsStorage:                                                  quantity("10Gi"),
+					usage.ResourcePersistentVolumeClaims:                                           quantity("2"),
+					corev1.ResourceName("fast.storageclass.storage.k8s.io/requests.storage"):       quantity("5Gi"),
+					corev1.ResourceName("fast.storageclass.storage.k8s.io/persistentvolumeclaims"): quantity("1"),
+				},
+				quotav1alpha1.ResourceList{
+					usage.ResourceRequestsStorage:                                                  quantity("10Gi"),
+					usage.ResourcePersistentVolumeClaims:                                           quantity("2"),
+					corev1.ResourceName("fast.storageclass.storage.k8s.io/requests.storage"):       quantity("5Gi"),
+					corev1.ResourceName("fast.storageclass.storage.k8s.io/persistentvolumeclaims"): quantity("1"),
+				},
+			)
+		}
+
+		// allConflictMarkers are the per-resource conflict strings in the
+		// stable order the webhook evaluates them.
+		allConflictMarkers := []string{
+			"ClusterResourceQuota storage validation failed",
+			"ClusterResourceQuota storage class 'fast' storage validation failed",
+			"ClusterResourceQuota PVC count validation failed",
+			"ClusterResourceQuota storage class 'fast' PVC count validation failed",
+		}
+
+		It("denies with every conflict listed in stable order when multiple quotas are exceeded", func() {
+			ns := makeNamespace(nsName, labels)
+			h := NewPersistentVolumeClaimWebhook(newTestCRQClient(ns, overcommittedCRQ()), zap.NewNop())
+			engine.POST("/webhook", h.Handle)
+
+			resp := sendWebhookRequest(engine, newPVCReview("20", makePVC("p1", "1Gi", "fast")))
+			Expect(resp.Response.Allowed).To(BeFalse())
+
+			msg := resp.Response.Result.Message
+			Expect(msg).To(ContainSubstring("admission denied"))
+			prev := -1
+			for _, marker := range allConflictMarkers {
+				idx := strings.Index(msg, marker)
+				Expect(idx).To(BeNumerically(">=", 0), "message should contain %q", marker)
+				Expect(idx).To(BeNumerically(">", prev), "conflicts out of order at %q", marker)
+				prev = idx
+			}
+		})
+
+		It("admits with every conflict as a warning in ReportOnly mode", func() {
+			ns := makeNamespace(nsName, labels)
+			crq := overcommittedCRQ()
+			crq.Spec.EnforcementMode = quotav1alpha1.EnforcementModeReportOnly
+			h := NewPersistentVolumeClaimWebhook(newTestCRQClient(ns, crq), zap.NewNop())
+			engine.POST("/webhook", h.Handle)
+
+			resp := sendWebhookRequest(engine, newPVCReview("21", makePVC("p1", "1Gi", "fast")))
+			Expect(resp.Response.Allowed).To(BeTrue())
+
+			warnings := resp.Response.Warnings
+			Expect(warnings).To(HaveLen(len(allConflictMarkers)))
+			for i, marker := range allConflictMarkers {
+				Expect(warnings[i]).To(ContainSubstring(marker))
+				Expect(warnings[i]).To(ContainSubstring("ReportOnly"))
+			}
+		})
+
+		It("denies on a confirmed exceed and still warns about unknown usage elsewhere", func() {
+			ns := makeNamespace(nsName, labels)
+			// Storage usage is recorded and over the limit; PVC count usage is
+			// missing from the status entirely.
+			crq := makeCRQ(crqName, labels,
+				quotav1alpha1.ResourceList{
+					usage.ResourceRequestsStorage:        quantity("10Gi"),
+					usage.ResourcePersistentVolumeClaims: quantity("2"),
+				},
+				quotav1alpha1.ResourceList{
+					usage.ResourceRequestsStorage: quantity("10Gi"),
+				},
+			)
+			h := NewPersistentVolumeClaimWebhook(newTestCRQClient(ns, crq), zap.NewNop())
+			engine.POST("/webhook", h.Handle)
+
+			resp := sendWebhookRequest(engine, newPVCReview("22", makePVC("p1", "1Gi", "")))
+			Expect(resp.Response.Allowed).To(BeFalse())
+			Expect(resp.Response.Result.Message).To(ContainSubstring("requests.storage limit exceeded"))
+
+			Expect(resp.Response.Warnings).To(HaveLen(1))
+			Expect(resp.Response.Warnings[0]).To(ContainSubstring("persistentvolumeclaims"))
+			Expect(resp.Response.Warnings[0]).To(ContainSubstring("unknown"))
+		})
+
+		It("admits with an unknown-usage warning when usage stats are missing", func() {
+			ns := makeNamespace(nsName, labels)
+			crq := makeCRQ(crqName, labels,
+				quotav1alpha1.ResourceList{
+					usage.ResourcePersistentVolumeClaims: quantity("2"),
+				},
+				nil,
+			)
+			h := NewPersistentVolumeClaimWebhook(newTestCRQClient(ns, crq), zap.NewNop())
+			engine.POST("/webhook", h.Handle)
+
+			resp := sendWebhookRequest(engine, newPVCReview("23", makePVC("p1", "1Gi", "")))
+			Expect(resp.Response.Allowed).To(BeTrue())
+			Expect(resp.Response.Warnings).To(HaveLen(1))
+			Expect(resp.Response.Warnings[0]).To(ContainSubstring("persistentvolumeclaims"))
+			Expect(resp.Response.Warnings[0]).To(ContainSubstring("unknown"))
+		})
+
+		It("returns violations and unknown usage together as warnings in ReportOnly mode", func() {
+			ns := makeNamespace(nsName, labels)
+			crq := makeCRQ(crqName, labels,
+				quotav1alpha1.ResourceList{
+					usage.ResourceRequestsStorage:        quantity("10Gi"),
+					usage.ResourcePersistentVolumeClaims: quantity("2"),
+				},
+				quotav1alpha1.ResourceList{
+					usage.ResourceRequestsStorage: quantity("10Gi"),
+				},
+			)
+			crq.Spec.EnforcementMode = quotav1alpha1.EnforcementModeReportOnly
+			h := NewPersistentVolumeClaimWebhook(newTestCRQClient(ns, crq), zap.NewNop())
+			engine.POST("/webhook", h.Handle)
+
+			resp := sendWebhookRequest(engine, newPVCReview("24", makePVC("p1", "1Gi", "")))
+			Expect(resp.Response.Allowed).To(BeTrue())
+
+			warnings := resp.Response.Warnings
+			Expect(warnings).To(HaveLen(2))
+			Expect(warnings[0]).To(ContainSubstring("requests.storage limit exceeded"))
+			Expect(warnings[0]).To(ContainSubstring("ReportOnly"))
+			Expect(warnings[1]).To(ContainSubstring("persistentvolumeclaims"))
+			Expect(warnings[1]).To(ContainSubstring("unknown"))
 		})
 	})
 })

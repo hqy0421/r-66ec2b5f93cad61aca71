@@ -130,6 +130,42 @@ var _ = Describe("runWebhook", func() {
 		Expect(resp.Response.Allowed).To(BeFalse())
 		Expect(resp.Response.Result.Code).To(Equal(int32(http.StatusForbidden)))
 	})
+
+	It("attaches validator warnings to allowed responses", func() {
+		engine.POST("/webhook", func(c *gin.Context) {
+			runWebhook(c, logger, webhookConfig{name: "t", requireNamespace: true},
+				func(context.Context, *admissionv1.AdmissionRequest) ([]string, error) {
+					return []string{"risk: quota would be exceeded"}, nil
+				})
+		})
+		body, _ := json.Marshal(admissionv1.AdmissionReview{
+			Request: &admissionv1.AdmissionRequest{
+				UID: "1", Operation: admissionv1.Create, Namespace: "ns",
+			},
+		})
+		code, resp := postReview(engine, body)
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(resp.Response.Allowed).To(BeTrue())
+		Expect(resp.Response.Warnings).To(Equal([]string{"risk: quota would be exceeded"}))
+	})
+
+	It("keeps validator warnings on denied responses", func() {
+		engine.POST("/webhook", func(c *gin.Context) {
+			runWebhook(c, logger, webhookConfig{name: "t", requireNamespace: true},
+				func(context.Context, *admissionv1.AdmissionRequest) ([]string, error) {
+					return []string{"usage unknown for pods"}, fmt.Errorf("denied")
+				})
+		})
+		body, _ := json.Marshal(admissionv1.AdmissionReview{
+			Request: &admissionv1.AdmissionRequest{
+				UID: "1", Operation: admissionv1.Create, Namespace: "ns",
+			},
+		})
+		code, resp := postReview(engine, body)
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(resp.Response.Allowed).To(BeFalse())
+		Expect(resp.Response.Warnings).To(Equal([]string{"usage unknown for pods"}))
+	})
 })
 
 var _ = Describe("WebhookAdmissionDenied reason emission", func() {
@@ -428,5 +464,60 @@ var _ = Describe("validateCRQStatusUsage", func() {
 			quotav1alpha1.ResourceList{corev1.ResourceCPU: *resource.NewQuantity(0, resource.DecimalSI)},
 		)
 		Expect(validateCRQStatusUsage(crq, corev1.ResourceCPU, quantity("1"), logger, "")).To(Succeed())
+	})
+})
+
+var _ = Describe("evaluateCRQStatusUsage", func() {
+	logger := zap.NewNop()
+
+	It("reports nothing when the resource is not hard-limited", func() {
+		crq := makeCRQ("c", nil,
+			quotav1alpha1.ResourceList{corev1.ResourceMemory: quantity("1Gi")},
+			quotav1alpha1.ResourceList{corev1.ResourceMemory: quantity("0")},
+		)
+		eval := evaluateCRQStatusUsage(crq, corev1.ResourceCPU, quantity("1"), logger, "")
+		Expect(eval).To(Equal(usageEvaluation{}))
+	})
+
+	It("reports unknown when the status has no usage for a hard-limited resource", func() {
+		crq := makeCRQ("c", nil,
+			quotav1alpha1.ResourceList{corev1.ResourceCPU: quantity("2")},
+			nil,
+		)
+		eval := evaluateCRQStatusUsage(crq, corev1.ResourceCPU, quantity("1"), logger, "")
+		Expect(eval.unknown).To(BeTrue())
+		Expect(eval.exceeded).To(BeFalse())
+		Expect(eval.detail).To(BeEmpty())
+	})
+
+	It("reports exceeded with a detail message when over the hard limit", func() {
+		crq := makeCRQ("c", nil,
+			quotav1alpha1.ResourceList{corev1.ResourceCPU: quantity("2")},
+			quotav1alpha1.ResourceList{corev1.ResourceCPU: quantity("2")},
+		)
+		eval := evaluateCRQStatusUsage(crq, corev1.ResourceCPU, quantity("1"), logger, "")
+		Expect(eval.exceeded).To(BeTrue())
+		Expect(eval.unknown).To(BeFalse())
+		Expect(eval.detail).To(ContainSubstring("cpu limit exceeded"))
+	})
+
+	It("reports exceeded in ReportOnly mode too; the caller decides admission", func() {
+		crq := makeCRQ("c", nil,
+			quotav1alpha1.ResourceList{corev1.ResourceCPU: quantity("2")},
+			quotav1alpha1.ResourceList{corev1.ResourceCPU: quantity("2")},
+		)
+		crq.Spec.EnforcementMode = quotav1alpha1.EnforcementModeReportOnly
+		eval := evaluateCRQStatusUsage(crq, corev1.ResourceCPU, quantity("1"), logger, "")
+		Expect(eval.exceeded).To(BeTrue())
+		Expect(eval.detail).To(ContainSubstring("cpu limit exceeded"))
+	})
+
+	It("reports nothing when usage plus requested stays within the limit", func() {
+		crq := makeCRQ("c", nil,
+			quotav1alpha1.ResourceList{corev1.ResourceCPU: quantity("5")},
+			quotav1alpha1.ResourceList{corev1.ResourceCPU: quantity("2")},
+		)
+		eval := evaluateCRQStatusUsage(crq, corev1.ResourceCPU, quantity("3"), logger, "")
+		Expect(eval).To(Equal(usageEvaluation{}))
 	})
 })

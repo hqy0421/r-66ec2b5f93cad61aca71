@@ -9,7 +9,7 @@ its `hard` limit:
 | Mode | Behavior |
 |---|---|
 | `Blocking` (default) | Denies the request. This is today's behavior. |
-| `ReportOnly` | Admits the request. The violation is still recorded via a `QuotaExceeded` event, `status.total.used` exceeding `status.total.hard`, and Prometheus metrics. |
+| `ReportOnly` | Admits the request and returns each violation as an admission warning. The violation is still recorded via a `QuotaExceeded` event, `status.total.used` exceeding `status.total.hard`, and Prometheus metrics. |
 
 A CRQ with `enforcementMode` unset behaves exactly as before this field existed.
 
@@ -17,7 +17,15 @@ A CRQ with `enforcementMode` unset behaves exactly as before this field existed.
 
 - **Webhook:** the admission check (`validateCRQStatusUsage`) is unchanged except for one
   branch — when usage would exceed the limit and the CRQ is `ReportOnly`, it returns
-  success instead of denying.
+  success instead of denying. For PersistentVolumeClaims, which can touch several limits
+  at once (total storage, per-storage-class storage, PVC count, per-storage-class PVC
+  count), every limit is evaluated against a single CRQ snapshot and the conflicts are
+  reported together in a stable order: `Blocking` denies the request with an error
+  listing every exceeded limit, while `ReportOnly` admits it and returns each exceeded
+  limit as an admission warning. When the CRQ status has no usage recorded yet for a
+  hard-limited resource, the webhook fails open for that resource and surfaces an
+  explicit "usage unknown" warning — without hiding confirmed violations on the other
+  resources.
 - **Controller:** the reconciler's usage aggregation, status update, and event recording
   are mode-agnostic. They already treat "observed usage above hard" as a fact to report,
   regardless of why it happened — so a `ReportOnly` CRQ running over quota is reported
